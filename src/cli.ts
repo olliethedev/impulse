@@ -27,9 +27,11 @@ Usage: impulse <group> <command> [arguments] [options]
   startup enable | disable | status
   doctor
   task validate FILE | preview FILE [--at TIME]
-  task register FILE --harness NAME [--name NAME] [--terminal NAME] [--session MODE] [--disabled]
+  task register FILE --harness NAME [--name NAME] [--terminal NAME] [--session MODE]
+                     [--fallback-harnesses NAME[,NAME...]] [--disabled]
   task update TASK [--file FILE] [--harness NAME] [--terminal NAME] [--session MODE]
                    [--clear-harness] [--clear-terminal] [--clear-session]
+                   [--fallback-harnesses NAME[,NAME...] | --clear-fallback-harnesses]
   task rename TASK --name NAME
   task list | show TASK | remove TASK
   task next [TASK] --at TIME | --after DURATION
@@ -43,6 +45,7 @@ Usage: impulse <group> <command> [arguments] [options]
   agent request --instructions TEXT | --instructions-file FILE [--no-wait]
   agent show ID | wait ID
   agent observe --file FILE             (optional harness progress JSON)
+  agent checkpoint --summary TEXT       (save verified progress before a usage-limit handoff)
   agent finish --outcome success|failed --summary TEXT
   agent handle ID --reason TEXT
   agent resolve ID --outcome success|failed --reason TEXT
@@ -57,8 +60,8 @@ Durations: positive integer s/m/h/d. Times: RFC 3339 with UTC offset.
 All work uses your harness's existing authentication and permissions.
 Built-in harnesses: codex, claude-code, pi.
 `;
-const booleanOptions = ["json", "help", "version", "disabled", "now", "reset-next", "no-wait", "force", "follow", "current", "apply", "clear-harness", "clear-terminal", "clear-session", "non-interactive"];
-const stringOptions = ["context", "request-id", "harness", "terminal", "session", "name", "file", "at", "after", "task", "instructions", "instructions-file", "outcome", "summary", "reason", "startup", "skill", "scope", "dir"];
+const booleanOptions = ["json", "help", "version", "disabled", "now", "reset-next", "no-wait", "force", "follow", "current", "apply", "clear-harness", "clear-terminal", "clear-session", "clear-fallback-harnesses", "non-interactive"];
+const stringOptions = ["context", "request-id", "harness", "terminal", "session", "fallback-harnesses", "name", "file", "at", "after", "task", "instructions", "instructions-file", "outcome", "summary", "reason", "startup", "skill", "scope", "dir"];
 const parsed = () => parseArgs({ args: process.argv.slice(2), allowPositionals: true, strict: true, options: Object.fromEntries([...booleanOptions.map(name => [name, { type: "boolean" as const }]), ...stringOptions.map(name => [name, { type: "string" as const }])]) });
 function publicValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(publicValue);
@@ -106,6 +109,7 @@ export async function main() {
     const currentRun = () => { if (values.current) { requireThat(context, "CONTEXT_REQUIRED", "--current requires a run context", 4); return context.run_id; } return needArg(); };
     const requireContext = () => { requireThat(context, "CONTEXT_REQUIRED", "This command requires an Impulse run context", 4); return context; };
     const outcome = () => { const value = required("outcome"); requireThat(["success", "failed"].includes(value), "INVALID_OUTCOME", "Outcome must be success or failed"); return value === "success" ? "succeeded" as const : "failed" as const; };
+    const fallbacks = () => required("fallback-harnesses").split(",").map(name => name.trim());
     let result: unknown;
     if (group === "setup") {
       allow("harness", "terminal", "session", "startup", "skill", "non-interactive");
@@ -150,16 +154,18 @@ export async function main() {
         if (command === "preview" && loaded.definition.schedule?.kind === "calendar") for (let i = 0; i < 4; i++) occurrences.push(nextCalendar(loaded.definition.schedule, occurrences.at(-1)!.at, loaded.definition.policy.catch_up));
         result = { valid: true, ...loaded, ...(command === "preview" ? { occurrences } : {}) };
       } else if (command === "register") {
-        allow("name", "harness", "terminal", "session", "disabled");
+        allow("name", "harness", "terminal", "session", "fallback-harnesses", "disabled");
         const harnesses = ["codex", "claude-code", "pi", ...Object.keys(engine.settings().harnesses)];
         requireThat(option("harness")?.trim(), "MISSING_OPTION", `--harness is required for task register; choose one of: ${harnesses.join(", ")}`);
         const loaded = loadDefinition(needArg());
-        result = mutate(() => engine.register(loaded, { ...(option("name") ? { name: required("name") } : {}), harness: required("harness"), ...(option("terminal") ? { terminal: required("terminal") } : {}), ...(option("session") ? { session: sessionMode(required("session")) } : {}), disabled: !!values.disabled }), loaded.hash); await startDaemon(engine);
+        result = mutate(() => engine.register(loaded, { ...(option("name") ? { name: required("name") } : {}), harness: required("harness"), ...(option("terminal") ? { terminal: required("terminal") } : {}), ...(option("session") ? { session: sessionMode(required("session")) } : {}), ...(option("fallback-harnesses") !== undefined ? { fallback_harnesses: fallbacks() } : {}), disabled: !!values.disabled }), loaded.hash); await startDaemon(engine);
       } else if (command === "update") {
-        allow("file", "harness", "terminal", "session", "clear-harness", "clear-terminal", "clear-session");
-        requireThat(!(values["clear-harness"] && option("harness")) && !(values["clear-terminal"] && option("terminal")) && !(values["clear-session"] && option("session")), "INVALID_OPTION", "Cannot set and clear the same override");
+        allow("file", "harness", "terminal", "session", "fallback-harnesses", "clear-harness", "clear-terminal", "clear-session", "clear-fallback-harnesses");
+        for (const key of ["harness", "terminal", "session", "fallback-harnesses"]) {
+          requireThat(!(values[`clear-${key}`] && option(key) !== undefined), "INVALID_OPTION", `Cannot set and clear --${key}`);
+        }
         const task = engine.task(needArg()), loaded = loadDefinition(option("file") ?? task.source);
-        result = mutate(() => engine.update(task.id, loaded, { ...(values["clear-harness"] ? { harness: null } : option("harness") ? { harness: required("harness") } : {}), ...(values["clear-terminal"] ? { terminal: null } : option("terminal") ? { terminal: required("terminal") } : {}), ...(values["clear-session"] ? { session: null } : option("session") ? { session: sessionMode(required("session")) } : {}) }), loaded.hash); await startDaemon(engine);
+        result = mutate(() => engine.update(task.id, loaded, { ...(values["clear-harness"] ? { harness: null } : option("harness") ? { harness: required("harness") } : {}), ...(values["clear-terminal"] ? { terminal: null } : option("terminal") ? { terminal: required("terminal") } : {}), ...(values["clear-session"] ? { session: null } : option("session") ? { session: sessionMode(required("session")) } : {}), ...(values["clear-fallback-harnesses"] ? { fallback_harnesses: null } : option("fallback-harnesses") !== undefined ? { fallback_harnesses: fallbacks() } : {}) }), loaded.hash); await startDaemon(engine);
       } else if (command === "rename") {
         allow("name"); result = mutate(() => engine.rename(needArg(), required("name"), context));
       } else if (command === "list") { allow(); result = engine.tasks(); }
@@ -208,6 +214,7 @@ export async function main() {
         result = values["no-wait"] ? agent : await waitFor(engine, "agent", agent.id);
       } else if (command === "show") { allow(); result = engine.agent(needArg()); }
       else if (command === "observe") { allow("file"); const input = loadObservation(required("file")); result = mutate(() => engine.observe(requireContext(), input), input); }
+      else if (command === "checkpoint") { allow("summary"); result = mutate(() => engine.checkpoint(requireContext(), required("summary"))); }
       else if (command === "wait") { allow(); result = await waitFor(engine, "agent", needArg()); }
       else if (command === "finish") { allow("outcome", "summary"); result = mutate(() => engine.finish(requireContext(), outcome(), required("summary"))); }
       else if (command === "handle") { allow("reason"); result = mutate(() => engine.handle(requireContext(), needArg(), required("reason"))); }

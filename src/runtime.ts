@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { Engine, type Ticket } from "./engine.ts";
+import { assignmentHarness, Engine, type Ticket } from "./engine.ts";
 import { Store } from "./store.ts";
 import { paths, type Paths } from "./paths.ts";
 import { ImpulseError, message } from "./errors.ts";
@@ -15,6 +15,8 @@ import { prepareProjectTrust } from "./project-trust.ts";
 import { activeStatuses, type Context, type ExecutionProfile } from "./types.ts";
 import { observeCodex } from "./codex-observation.ts";
 import { claudeSettings, supportsClaudeObservation } from "./claude-observation.ts";
+import { quotaProtocol } from "./config.ts";
+import { inspectQuota, type QuotaFailure } from "./quota.ts";
 
 export async function startDaemon(engine: Engine) {
   const current = engine.lease();
@@ -72,7 +74,10 @@ async function launch(engine: Engine, ticket: Ticket) {
   const contextFile = join(p.contexts, `${ticket.id}.json`);
   privateJson(contextFile, { ...context, paths: p });
   const file = join(p.launches, `${ticket.id}.json`);
-  const descriptor: LaunchDescriptor = { schema_version: 1, ticket, task_name: engine.task(run.task_id).name, paths: p, context_file: contextFile, profile: run.profile, runner: { command: [...selfCommand(), "_runner", file], cwd: run.definition.cwd }, keep_open: !!agent && run.profile.session !== "headless", ...(agent ? { instructions: assignmentInstructions(agent.instructions, contextFile, selfCommand()) + sessionNote(run.profile) } : {}) };
+  const { harness_profile: _primary, fallback_harnesses: _fallbacks, ...shared } = run.profile;
+  const profile = { ...shared, ...assignmentHarness(run, agent) };
+  const quota = agent?.fallback_index !== undefined && agent.id === run.root_agent ? quotaProtocol(profile) : undefined;
+  const descriptor: LaunchDescriptor = { schema_version: 1, ticket, task_name: engine.task(run.task_id).name, paths: p, context_file: contextFile, profile, runner: { command: [...selfCommand(), "_runner", file], cwd: run.definition.cwd }, keep_open: !!agent && profile.session !== "headless", ...(quota ? { quota_protocol: quota } : {}), ...(agent ? { instructions: assignmentInstructions(agent.instructions, contextFile, selfCommand(), !!quota) + sessionNote(profile) } : {}) };
   if (agent) {
     descriptor.instructions_file = join(p.launches, `${ticket.id}.instructions.md`);
     writeFileSync(descriptor.instructions_file, descriptor.instructions!, { mode: 0o600 });
@@ -95,18 +100,20 @@ async function headlessCommand(engine: Engine, context: Context, descriptor: Lau
   if (profile.harness === "claude-code") {
     const help = Bun.spawnSync(["claude", "--help"], { stdout: "pipe", stderr: "pipe", timeout: 15000 }).stdout.toString();
     const deny = help.includes("--permission-prompts") ? ["--permission-prompts", "none"] : [];
+    const stream = descriptor.quota_protocol ? ["--output-format", "stream-json", "--verbose"] : [];
     const version = Bun.spawnSync(["claude", "--version"], { stdout: "pipe", stderr: "pipe", timeout: 15000 });
     if (version.exitCode === 0 && supportsClaudeObservation(version.stdout.toString())) {
       const session = resume ?? randomUUID(), settings = join(descriptor.paths.launches, `${descriptor.ticket.id}.claude-settings.json`);
       privateJson(settings, claudeSettings(selfCommand(), descriptor.context_file, session));
       engine.observe(context, { state: "unavailable", session_id: session, note: "Waiting for Claude observation hooks. User or managed policy can disable hooks." }, "claude-hooks");
-      return ["claude", "-p", ...deny, "--settings", settings, ...(resume ? ["--resume", session] : ["--session-id", session]), prompt];
+      return ["claude", "-p", ...deny, ...stream, "--settings", settings, ...(resume ? ["--resume", session] : ["--session-id", session]), prompt];
     }
     engine.observe(context, { state: "unavailable", note: "This Claude Code version has no verified observation adapter; inspect the run log." }, "claude-hooks");
-    return ["claude", "-p", ...deny, ...(resume ? ["--resume", resume] : []), prompt];
+    return ["claude", "-p", ...deny, ...stream, ...(resume ? ["--resume", resume] : []), prompt];
   }
   engine.observe(context, { state: "unavailable", note: "Headless Codex has no private observation transport; inspect the run log." }, "codex-app-server");
-  return resume ? ["codex", "exec", "resume", resume, prompt] : ["codex", "exec", "--cd", cwd, prompt];
+  const stream = descriptor.quota_protocol ? ["--json"] : [];
+  return resume ? ["codex", "exec", "resume", resume, prompt] : ["codex", "exec", ...stream, "--cd", cwd, prompt];
 }
 /** Tells the agent how its session ends in a mode other than keep-open. */
 function sessionNote(profile: ExecutionProfile): string {
@@ -236,10 +243,16 @@ export async function runner(file: string) {
     if (engine.heartbeat(ticket, nonce).cancel) throw new Error("Cancelled before execution started");
     const invocation = process.platform === "win32" && !external ? windowsCommand(command, run.definition.cwd, join(descriptor.paths.launches, `${ticket.id}.process.json`), controlFile, outcomeFile) : command;
     let exit: Promise<ExecutionExit>;
+    let quotaResult: Promise<QuotaFailure | undefined> | undefined;
     if (!script && !headless && process.platform !== "win32") { terminal = terminalProcess(invocation, run.definition.cwd, env); child = terminal.process; exit = terminal.exited; }
     else {
       const spawned = spawn(invocation[0]!, invocation.slice(1), { cwd: run.definition.cwd, env, detached: process.platform !== "win32", stdio: script || headless ? ["ignore", "pipe", "pipe"] : "inherit", windowsHide: script || headless });
-      if (script || headless) { spawned.stdout?.on("data", bytes => writeSync(log!, bytes)); spawned.stderr?.on("data", bytes => writeSync(log!, bytes)); }
+      if (script || headless) {
+        if (descriptor.quota_protocol && spawned.stdout) {
+          quotaResult = inspectQuota(spawned.stdout, descriptor.quota_protocol, text => writeSync(log!, text + "\n")).catch(() => undefined);
+        } else spawned.stdout?.on("data", bytes => writeSync(log!, bytes));
+        spawned.stderr?.on("data", bytes => writeSync(log!, bytes));
+      }
       child = spawned; exit = childExit(spawned);
     }
     // Record the complete group set only after the final spawn; an interrupted launch stays uncertain.
@@ -261,7 +274,7 @@ export async function runner(file: string) {
         else external = true;
       } catch { external = true; }
     }
-    engine.ended(ticket, nonce, result.code, result.error, external);
+    engine.ended(ticket, nonce, result.code, result.error, external, await quotaResult);
   } catch (error) {
     console.error(`Impulse runner: ${message(error)}`);
     let uncertain = external && !!child?.pid;

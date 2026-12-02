@@ -3,7 +3,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { ImpulseError, message, requireThat } from "./errors.ts";
 import { duration, timestamp, validateCron, localZone } from "./schedule.ts";
-import { sessionModes, type Definition, type ExecutionProfile, type Profile, type SessionMode, type Settings } from "./types.ts";
+import { sessionModes, type Definition, type ExecutionProfile, type HarnessProfile, type Profile, type SessionMode, type Settings, type TaskOverrides } from "./types.ts";
 
 type Table = Record<string, unknown>;
 function table(value: unknown, allowed: string[], label: string): Table {
@@ -124,13 +124,13 @@ export function parseSettings(raw: string): Settings {
       const result: Record<string, Profile> = {};
       for (const [name, value] of Object.entries(values)) {
         requireThat(!["__proto__", "prototype", "constructor"].includes(name), "INVALID_CONFIG", "Invalid profile name");
-        const p = table(value, label === "harnesses" ? ["command", "lifecycle", "headless_command"] : ["command", "lifecycle"], `${label}.${name}`);
+        const p = table(value, label === "harnesses" ? ["command", "lifecycle", "headless_command", "quota_protocol"] : ["command", "lifecycle"], `${label}.${name}`);
         const launchCommand = (value: unknown, field: string) => {
           const cmd = command(value, `${label}.${name}.${field}`);
           requireThat(cmd.slice(1).includes("{launch_file}") && cmd.filter(x => x.includes("{launch_file}")).every(x => x === "{launch_file}"), "INVALID_CONFIG", "Custom commands require a whole-argument {launch_file} placeholder after the executable");
           return cmd;
         };
-        result[name] = { command: launchCommand(p.command, "command"), lifecycle: choice(p.lifecycle ?? "process", ["process", "external"], `${label}.${name}.lifecycle`), ...(p.headless_command !== undefined ? { headless_command: launchCommand(p.headless_command, "headless_command") } : {}) };
+        result[name] = { command: launchCommand(p.command, "command"), lifecycle: choice(p.lifecycle ?? "process", ["process", "external"], `${label}.${name}.lifecycle`), ...(p.headless_command !== undefined ? { headless_command: launchCommand(p.headless_command, "headless_command") } : {}), ...(p.quota_protocol !== undefined ? { quota_protocol: choice(p.quota_protocol, ["claude-code", "codex"], `${label}.${name}.quota_protocol`) } : {}) };
       }
       return result;
     }
@@ -153,11 +153,27 @@ export function parseSettings(raw: string): Settings {
   }
 }
 export function sessionMode(value: unknown, label = "session"): SessionMode { return choice(value, sessionModes, label); }
-export function executionProfile(settings: Settings, overrides: { harness?: string; terminal?: string; session?: SessionMode }): ExecutionProfile {
+export function quotaProtocol(profile: HarnessProfile) {
+  if (profile.harness_profile) return profile.harness_profile.quota_protocol;
+  if (profile.harness === "claude-code" || profile.harness === "codex") return profile.harness;
+}
+export function executionProfile(settings: Settings, overrides: TaskOverrides, work?: Definition["work"]["kind"]): ExecutionProfile {
   const harness = overrides.harness ?? settings.defaults.harness, terminal = overrides.terminal ?? settings.defaults.terminal;
   const session = overrides.session ?? settings.defaults.session ?? "keep-open";
-  requireThat(["codex", "claude-code", "pi"].includes(harness) || Object.hasOwn(settings.harnesses, harness), "INVALID_PROFILE", `Unknown harness: ${harness}`);
   requireThat(["konsole", "yakuake", "terminal-app", "windows-terminal"].includes(terminal) || Object.hasOwn(settings.terminals, terminal), "INVALID_PROFILE", `Unknown terminal: ${terminal}`);
-  requireThat(session !== "headless" || !settings.harnesses[harness] || settings.harnesses[harness]!.headless_command, "INVALID_PROFILE", `Harness ${harness} has no headless_command, so it cannot run headless`);
-  return { harness, terminal, ...(session !== "keep-open" ? { session } : {}), ...(settings.harnesses[harness] ? { harness_profile: settings.harnesses[harness] } : {}), ...(settings.terminals[terminal] ? { terminal_profile: settings.terminals[terminal] } : {}) };
+  const names = [harness, ...(overrides.fallback_harnesses ?? [])];
+  const [primary, ...fallbacks] = names.map(name => {
+    const profile = Object.hasOwn(settings.harnesses, name) ? settings.harnesses[name] : undefined;
+    requireThat(["codex", "claude-code", "pi"].includes(name) || profile, "INVALID_PROFILE", `Unknown harness: ${name}`);
+    requireThat(session !== "headless" || !profile || profile.headless_command, "INVALID_PROFILE", `Harness ${name} has no headless_command, so it cannot run headless`);
+    return { harness: name, ...(profile ? { harness_profile: profile } : {}) };
+  });
+  if (fallbacks.length) {
+    requireThat(work === "agent" && session === "headless", "INVALID_PROFILE", "Fallback harnesses require a headless agent task");
+    requireThat(new Set(names).size === names.length, "INVALID_PROFILE", "Primary and fallback harness names must be distinct");
+    for (const profile of [primary!, ...fallbacks]) {
+      requireThat(quotaProtocol(profile) && profile.harness_profile?.lifecycle !== "external", "INVALID_PROFILE", `Harness ${profile.harness} needs a supported quota protocol and a process-owned lifecycle for fallback`);
+    }
+  }
+  return { harness, terminal, ...(session !== "keep-open" ? { session } : {}), ...(primary?.harness_profile ? { harness_profile: primary.harness_profile } : {}), ...(settings.terminals[terminal] ? { terminal_profile: settings.terminals[terminal] } : {}), ...(fallbacks.length ? { fallback_harnesses: fallbacks } : {}) };
 }

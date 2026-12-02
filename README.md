@@ -98,7 +98,7 @@ An agent request belongs to the current run, including with `--no-wait`. To laun
 
 `run confirm-ended`, `agent resolve` and `run resume` are operator commands used outside a run context, after verifying what happened. See [recovery procedures](docs/operations.md#timing-failures-and-recovery).
 
-Start a failure investigation with `impulse run diagnose RUN --json`. Supported Codex launches observe their private app-server; Claude Code 2.1.269+ uses session-scoped observation hooks. Older launches and custom harnesses retain their existing lifecycle behavior, and diagnostics identify unavailable evidence. Custom wrappers can opt into `agent observe`. A failed model turn raises an alert while execution remains tracked: tools and external work may still be running. No automatic retry, model change, or schedule change follows an observation.
+Start a failure investigation with `impulse run diagnose RUN --json`. Supported Codex launches observe their private app-server; Claude Code 2.1.269+ uses session-scoped observation hooks. Older launches and custom harnesses retain their existing lifecycle behavior, and diagnostics identify unavailable evidence. Custom wrappers can opt into `agent observe`. A failed model turn raises an alert while execution remains tracked: tools and external work may still be running. A headless agent task can opt into [fallback harnesses](docs/operations.md#fallback-harnesses) for confirmed account-usage limits.
 
 ## Build and install
 

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { detach, powershell, powershellQuote, runCommand, shellQuote } from "./platform.ts";
 import { ImpulseError } from "./errors.ts";
-import type { ExecutionProfile } from "./types.ts";
+import type { ExecutionProfile, QuotaProtocol } from "./types.ts";
 
 export interface LaunchDescriptor {
   schema_version: 1;
@@ -14,6 +14,7 @@ export interface LaunchDescriptor {
   instructions_file?: string;
   context_file: string;
   profile: ExecutionProfile;
+  quota_protocol?: QuotaProtocol;
   keep_open: boolean;
 }
 export function substitute(command: string[], file: string): string[] { return command.map(arg => arg === "{launch_file}" ? file : arg); }
@@ -75,6 +76,9 @@ export async function launchTerminal(descriptor: LaunchDescriptor, file: string)
     default: throw new ImpulseError("UNKNOWN_TERMINAL", `Unknown terminal ${profile.terminal}`, 6);
   }
 }
-export function assignmentInstructions(instructions: string, contextFile: string, executable: string[]): string {
-  return `${instructions}\n\nImpulse assignment instructions:\nThis work belongs to a durable local run. Use the Impulse CLI for nested agent requests and scheduling changes. The context file is ${JSON.stringify(contextFile)}. Pass --context with this path if your harness does not inherit IMPULSE_CONTEXT.\nCLI argument prefix: ${JSON.stringify(executable)}.\nWhen your assigned work is complete, execute agent finish --outcome success --summary <your summary>, or agent finish --outcome failed --summary <reason>, with this context. Report only work you actually completed. An exit from the terminal is not an outcome. The terminal remains available after the report.\nIf quota prevents completion, save progress and external-effect receipts, schedule an authorized retry with task next when the reset time is known, and report failed with the reason.\nDo not use the completed assignment context for further work. User and harness permissions still apply.\n`;
+export function assignmentInstructions(instructions: string, contextFile: string, executable: string[], fallback = false): string {
+  const quota = fallback
+    ? "This task has alternate harnesses. When progress can safely be handed off, use agent checkpoint --summary <completed work, verified external effects, and remaining work> in a standalone tool call that prints its marker unchanged. Verify that all external work has ended before saving. New tool actions invalidate the checkpoint for automatic handoff. Report explicit outcomes normally."
+    : "If quota prevents completion, save progress and external-effect receipts, schedule an authorized retry with task next when the reset time is known, and report failed with the reason.";
+  return `${instructions}\n\nImpulse assignment instructions:\nThis work belongs to a durable local run. Use the Impulse CLI for nested agent requests and scheduling changes. The context file is ${JSON.stringify(contextFile)}. Pass --context with this path if your harness does not inherit IMPULSE_CONTEXT.\nCLI argument prefix: ${JSON.stringify(executable)}.\nWhen your assigned work is complete, execute agent finish --outcome success --summary <your summary>, or agent finish --outcome failed --summary <reason>, with this context. Report only work you actually completed. An exit from the terminal is not an outcome. The terminal remains available after the report.\n${quota}\nDo not use the completed assignment context for further work. User and harness permissions still apply.\n`;
 }

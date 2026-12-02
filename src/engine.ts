@@ -1,14 +1,22 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { defaultSettings, executionProfile, type LoadedDefinition } from "./config.ts";
 import { requireThat } from "./errors.ts";
 import { duration, firstDue, nextCalendar, timestamp, zone } from "./schedule.ts";
 import { Store } from "./store.ts";
-import { activeStatuses, type SessionMode, type Agent, type ClockSample, type Context, type Due, type Execution, type HarnessObservation, type Lease, type Observation, type Outcome, type Run, type Settings, type Task } from "./types.ts";
+import { activeStatuses, type SessionMode, type Agent, type ClockSample, type Context, type Due, type Execution, type HarnessObservation, type HarnessProfile, type Lease, type Observation, type Outcome, type Run, type Settings, type Task, type TaskOverrides } from "./types.ts";
+import type { QuotaFailure } from "./quota.ts";
 
 const id = (prefix: string) => `${prefix}_${randomUUID()}`;
 const active = (status: string) => activeStatuses.includes(status as Run["status"]);
 const resumableStatuses: Agent["status"][] = ["unconfirmed", "failed", "interrupted"];
 const resumableSession = (agent: Agent) => agent.observation?.source === "claude-hooks" || agent.observation?.source === "codex-app-server" ? agent.observation.session_id : undefined;
+export function assignmentHarness(run: Run, agent?: Agent | null): HarnessProfile {
+  const index = agent?.fallback_index ?? 0;
+  return index === 0 ? { harness: run.profile.harness, ...(run.profile.harness_profile ? { harness_profile: run.profile.harness_profile } : {}) } : run.profile.fallback_harnesses![index - 1]!;
+}
+function quotaKey(profile: HarnessProfile) {
+  return `quota:${createHash("sha256").update(JSON.stringify(profile)).digest("hex")}`;
+}
 export interface Ticket { kind: "script" | "agent"; id: string; ticket: string; run_id: string }
 export class Engine {
   constructor(public store: Store, public now: () => number = Date.now, private clock: () => ClockSample | undefined = () => undefined) {}
@@ -47,20 +55,20 @@ export class Engine {
       this.store.setMeta(receiptKey, { fingerprint, result }); return result;
     });
   }
-  register(loaded: LoadedDefinition, options: { name?: string; harness?: string; terminal?: string; session?: SessionMode; disabled?: boolean } = {}): Task {
+  register(loaded: LoadedDefinition, options: TaskOverrides & { name?: string; disabled?: boolean } = {}): Task {
     return this.store.atomic(() => {
       const old = this.tasks().find(t => t.source === loaded.path); if (old) return old;
       const name = options.name ?? loaded.definition.name;
       requireThat(!this.tasks().some(t => t.name === name), "NAME_CONFLICT", `Task name ${name} is already registered; use --name`, 4);
       if (loaded.definition.first_run.kind === "at") timestamp(loaded.definition.first_run.at, this.now());
-      const overrides = { ...(options.harness ? { harness: options.harness } : {}), ...(options.terminal ? { terminal: options.terminal } : {}), ...(options.session ? { session: options.session } : {}) };
-      const task: Task = { id: id("task"), name, source: loaded.path, source_hash: loaded.hash, definition: loaded.definition, revision: 1, registered_at: this.now(), enabled: !options.disabled, removed: false, overrides, profile: executionProfile(this.settings(), overrides), next: firstDue(loaded.definition, this.now()), last_run: null, hold: false, zone: zone(loaded.definition.schedule), last_calendar_nominal: null };
+      const { name: _name, disabled, ...overrides } = options;
+      const task: Task = { id: id("task"), name, source: loaded.path, source_hash: loaded.hash, definition: loaded.definition, revision: 1, registered_at: this.now(), enabled: !disabled, removed: false, overrides, profile: executionProfile(this.settings(), overrides, loaded.definition.work.kind), next: firstDue(loaded.definition, this.now()), last_run: null, hold: false, zone: zone(loaded.definition.schedule), last_calendar_nominal: null };
       const clock = this.clock(); if (clock) task.registered_clock = clock;
       task.next = this.initial(task);
       this.store.put("tasks", task); this.event(task.id, null, "registered"); return task;
     });
   }
-  update(reference: string, loaded: LoadedDefinition, changes: { harness?: string | null; terminal?: string | null; session?: SessionMode | null } = {}): Task {
+  update(reference: string, loaded: LoadedDefinition, changes: { [K in keyof TaskOverrides]?: TaskOverrides[K] | null } = {}): Task {
     return this.store.atomic(() => {
       const task = this.task(reference);
       requireThat(!task.removed, "NOT_FOUND", "Task is unregistered", 3);
@@ -71,7 +79,9 @@ export class Engine {
         else if (changes[key] !== undefined) (task.overrides as Record<string, string>)[key] = changes[key];
       }
       task.definition = loaded.definition; task.source = loaded.path; task.source_hash = loaded.hash;
-      task.profile = executionProfile(this.settings(), task.overrides); task.revision++;
+      if (changes.fallback_harnesses === null) delete task.overrides.fallback_harnesses;
+      else if (changes.fallback_harnesses !== undefined) task.overrides.fallback_harnesses = changes.fallback_harnesses;
+      task.profile = executionProfile(this.settings(), task.overrides, task.definition.work.kind); task.revision++;
       this.recompute(task); this.store.put("tasks", task); this.event(task.id, null, "updated", { revision: task.revision }); return task;
     });
   }
@@ -93,7 +103,7 @@ export class Engine {
   applySettings(settings: Settings): Settings {
     return this.store.atomic(() => {
       for (const task of this.tasks()) {
-        const profile = executionProfile(settings, task.overrides);
+        const profile = executionProfile(settings, task.overrides, task.definition.work.kind);
         if (JSON.stringify(profile) !== JSON.stringify(task.profile)) {
           task.profile = profile; task.revision++; this.recompute(task); this.store.put("tasks", task);
           this.event(task.id, null, "profile_updated", { revision: task.revision });
@@ -183,7 +193,11 @@ export class Engine {
       requireThat(previous.revision === task.revision, "CONFIG_CHANGED", `This run used revision ${previous.revision}; revision ${task.revision} is applied, so start a fresh run with task run`, 4);
       requireThat(!this.runs(task.id).some(r => active(r.status)), "TASK_ACTIVE", "This task already has active work", 4);
       const run = this.admit(task, "resume", 0), next = this.agent(run.root_agent!);
-      if (mode) { run.profile = executionProfile(this.settings(), { ...task.overrides, session: mode }); this.store.put("runs", run); }
+      if (mode || previous.profile.fallback_harnesses || run.profile.fallback_harnesses) {
+        run.profile = executionProfile(this.settings(), { harness: assignmentHarness(previous, agent).harness, terminal: task.profile.terminal, session: mode ?? task.profile.session ?? "keep-open" });
+        delete next.fallback_index;
+        this.store.put("runs", run);
+      }
       next.resumes = { run_id: previous.id, agent_id: agent.id, session_id: session };
       this.store.put("agents", next); this.event(task.id, run.id, "resumed", next.resumes); return run;
     });
@@ -192,13 +206,36 @@ export class Engine {
   private admit(task: Task, trigger: string, attempt: number): Run {
     const runId = id("run");
     const run: Run = { id: runId, task_id: task.id, revision: task.revision, definition: task.definition, profile: task.profile, status: "queued", created_at: this.now(), finished_at: null, trigger, script: task.definition.work.kind === "script" ? this.execution() : null, context: { run_id: runId, task_id: task.id, revision: task.revision, token: randomUUID() }, cancel: false, force: false, root_agent: null, retry_attempt: attempt, next_mutation: false };
-    if (task.definition.work.kind === "agent") { const agent = this.createAgent(run, task.definition.work.instructions, null); run.root_agent = agent.id; }
+    if (task.definition.work.kind === "agent") { const agent = this.createAgent(run, task.definition.work.instructions, null, run.profile.fallback_harnesses ? 0 : undefined); run.root_agent = agent.id; }
     this.store.put("runs", run); task.last_run = run.id; this.store.put("tasks", task); this.event(task.id, run.id, "admitted", { trigger, revision: run.revision }); return run;
   }
-  private createAgent(run: Run, instructions: string, parent: string | null): Agent {
+  private createAgent(run: Run, instructions: string, parent: string | null, fallbackIndex?: number): Agent {
     const agentId = id("agent");
     const agent: Agent = { ...this.execution(), id: agentId, run_id: run.id, parent_id: parent, instructions, created_at: this.now(), context: { run_id: run.id, task_id: run.task_id, revision: run.revision, agent_id: agentId, token: randomUUID() }, summary: null, handled: null, outcome: null };
+    if (fallbackIndex !== undefined) agent.fallback_index = fallbackIndex;
     this.store.put("agents", agent); return agent;
+  }
+  private handoff(run: Run, agent: Agent, checkpoint?: Agent["checkpoint"]) {
+    const index = agent.fallback_index!;
+    if (index >= run.profile.fallback_harnesses!.length) return;
+    const instructions = checkpoint ? `${agent.instructions}\n\nProgress saved by the previous attempt. Verify the listed effects and complete the remaining work:\n${checkpoint.summary}` : agent.instructions;
+    const next = this.createAgent(run, instructions, null, index + 1);
+    agent.superseded_by = next.id;
+    this.store.put("agents", agent);
+    run.root_agent = next.id;
+    this.store.put("runs", run);
+    this.event(run.task_id, run.id, "harness_fallback", { from: { agent_id: agent.id, harness: assignmentHarness(run, agent).harness }, to: { agent_id: next.id, harness: assignmentHarness(run, next).harness }, checkpoint: !!checkpoint });
+  }
+  checkpoint(context: Context, summary: string): string {
+    return this.store.atomic(() => {
+      const { run, agent } = this.context(context);
+      requireThat(agent?.fallback_index !== undefined && agent.id === run.root_agent && agent.status === "running", "NO_FALLBACK_ATTEMPT", "A checkpoint requires a running fallback-enabled assignment", 4);
+      requireThat(summary.trim() && summary.length <= 8192 && !summary.includes("\0"), "INVALID_CHECKPOINT", "Supply a progress summary of at most 8192 characters without NUL");
+      agent.checkpoint = { id: randomUUID(), summary };
+      this.store.put("agents", agent);
+      this.event(run.task_id, run.id, "checkpoint_saved", { agent_id: agent.id });
+      return `IMPULSE_CHECKPOINT:${agent.checkpoint.id}`;
+    });
   }
   capacity(): { used: number; limit: number } { return { used: this.store.all("agents").filter(a => ["launching", "running", "stopping", "uncertain"].includes(a.status)).length, limit: this.settings().limits.agents }; }
   capacityReport() {
@@ -213,7 +250,7 @@ export class Engine {
       const { run, agent: parent } = this.context(context);
       requireThat(instructions.trim().length > 0, "INVALID_INSTRUCTIONS", "Instructions cannot be empty");
       if (parent) { const cap = this.capacity(); requireThat(cap.used < cap.limit, "CAPACITY_FULL", "All agent slots are occupied; schedule future work or try later", 5); }
-      const agent = this.createAgent(run, instructions, parent?.id ?? null);
+      const agent = this.createAgent(run, instructions, parent?.id ?? null, parent?.fallback_index);
       if (parent) { agent.status = "launching"; this.store.put("agents", agent); }
       this.event(run.task_id, run.id, "agent_requested", { agent_id: agent.id, parent_id: agent.parent_id }); return agent;
     });
@@ -289,7 +326,7 @@ export class Engine {
       run.status = run.cancel ? "stopping" : components.some(c => c.status === "uncertain") ? "uncertain" : "running";
       this.store.put("runs", run); return;
     }
-    const unhandled = agents.filter(a => !a.handled);
+    const unhandled = agents.filter(a => !a.handled && !a.superseded_by);
     let outcome: Outcome;
     if (run.cancel) outcome = "cancelled";
     else if (run.script?.status === "failed" || unhandled.some(a => a.status === "failed")) outcome = "failed";
@@ -378,7 +415,18 @@ export class Engine {
       }
       let capacity = this.capacity();
       for (const agent of this.store.all("agents")) {
-        if (this.run(agent.run_id).cancel) continue;
+        const run = this.run(agent.run_id);
+        if (run.cancel) continue;
+        if (agent.status === "queued" && agent.fallback_index !== undefined && agent.id === run.root_agent) {
+          const profile = assignmentHarness(run, agent);
+          const resetAt = this.store.meta<number>(quotaKey(profile));
+          if (resetAt && resetAt > this.now()) {
+            agent.status = "failed"; agent.ended_at = this.now(); agent.error = "Account usage limit has not reset";
+            this.store.put("agents", agent);
+            this.event(run.task_id, run.id, "harness_skipped", { agent_id: agent.id, harness: profile.harness, reset_at: resetAt });
+            this.handoff(run, agent); this.settle(run.id); continue;
+          }
+        }
         if (agent.status === "queued" && capacity.used < capacity.limit) { agent.status = "launching"; capacity.used++; }
         if (agent.status === "launching" && agent.launch_at === null) {
           agent.launch_at = this.now(); agent.boot_id = bootId; this.store.put("agents", agent);
@@ -459,7 +507,7 @@ export class Engine {
         observation: e.observation ?? null, observation_age_ms: e.observation ? Math.max(0, this.now() - e.observation.at) : null,
         last_harness_failure: e.last_harness_failure ?? null,
         error: e.error, exit_code: e.exit_code, ended_at: e.ended_at, process_groups: e.process_groups ?? null,
-        ...(kind === "agent" ? { outcome: (e as Agent).outcome, summary: (e as Agent).summary } : {}) };
+        ...(kind === "agent" ? { harness: assignmentHarness(run, e as Agent).harness, outcome: (e as Agent).outcome, summary: (e as Agent).summary, superseded_by: (e as Agent).superseded_by } : {}) };
     });
     const activeRuns = this.runs(task.id).filter(r => active(r.status)).map(r => r.id);
     const recovery: { command: string[]; when: string }[] = [];
@@ -473,11 +521,21 @@ export class Engine {
       schedule: { enabled: task.enabled, hold: task.hold, next: task.next, active_runs: activeRuns },
       note: "Read-only diagnosis. Observations may be stale; idle and zero observed tools do not prove external work ended. Existing schedules are unchanged." };
   }
-  ended(ticket: Ticket, nonce: string, exitCode: number | null, error: string | null = null, external = false) {
+  ended(ticket: Ticket, nonce: string, exitCode: number | null, error: string | null = null, external = false, quota?: QuotaFailure) {
     return this.store.atomic(() => {
       const run = this.run(ticket.run_id), execution = ticket.kind === "agent" ? this.agent(ticket.id) : run.script;
       requireThat(execution?.runner_nonce === nonce, "RUNNER_CHANGED", "Runner identity mismatch", 4);
       if (!active(execution.status)) return;
+      const agent = ticket.kind === "agent" ? execution as Agent : null;
+      const capped = quota && agent?.fallback_index !== undefined && agent.id === run.root_agent && !external && !run.cancel && !error && exitCode !== null && exitCode !== 0;
+      if (capped) {
+        const resetAt = quota.resetAt;
+        if (resetAt !== undefined && resetAt > this.now()) {
+          const key = quotaKey(assignmentHarness(run, agent));
+          this.store.setMeta(key, Math.max(resetAt, this.store.meta<number>(key) ?? 0));
+        }
+        error = "Account usage limit reached";
+      }
       error ??= execution.observation?.state === "failed" ? execution.observation.error?.message ?? "Harness reported a failed turn" : null;
       execution.exit_code = exitCode; execution.error = error;
       if (external) {
@@ -487,7 +545,15 @@ export class Engine {
       }
       else { execution.status = run.cancel ? "cancelled" : ticket.kind === "script" ? exitCode === 0 && !error ? "succeeded" : "failed" : error ? "failed" : "unconfirmed"; execution.ended_at = this.now(); }
       if (ticket.kind === "agent") this.store.put("agents", execution as Agent); else { run.script = execution; this.store.put("runs", run); }
-      this.event(run.task_id, run.id, "execution_ended", { id: ticket.id, status: execution.status, exit_code: exitCode, error }); this.settle(run.id);
+      this.event(run.task_id, run.id, "execution_ended", { id: ticket.id, status: execution.status, exit_code: exitCode, error });
+      if (capped && agent && agent.fallback_index! < run.profile.fallback_harnesses!.length) {
+        const checkpoint = agent.checkpoint?.id === quota.checkpoint ? agent.checkpoint : undefined;
+        const blocked = !quota.beforeWork && !checkpoint ? "work may have started without a current checkpoint"
+          : this.agents(run.id).some(a => a.parent_id === agent.id && active(a.status)) ? "child work is still active" : null;
+        if (blocked) this.event(run.task_id, run.id, "harness_fallback_blocked", { agent_id: agent.id, reason: blocked });
+        else this.handoff(run, agent, checkpoint);
+      }
+      this.settle(run.id);
     });
   }
   launchFailed(ticket: Ticket, error: string) {
