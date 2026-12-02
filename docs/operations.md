@@ -58,6 +58,22 @@ command = ["/path/to/agent-wrapper", "{launch_file}"]
 headless_command = ["/path/to/agent-wrapper", "--headless", "{launch_file}"]
 ```
 
+## Fallback harnesses
+
+An agent task running headless can opt into an ordered list of alternate harnesses. The list is a local execution setting. Use distinct harness names for accounts that have separate usage allowances.
+
+```sh
+impulse task register task.toml --harness claude-code --session headless --fallback-harnesses alternate,codex
+impulse task update TASK --fallback-harnesses alternate,codex
+impulse task update TASK --clear-fallback-harnesses
+```
+
+After a terminal account-usage rejection and verified process exit, Impulse can queue the next harness as a new assignment within the same run. Each assignment uses its configured credentials and gets a fresh context in the same directory. `run show` records the attempts and handoffs. Ordinary throttling, permission failures, missing evidence, and cancellation cannot trigger a handoff. A future provider-reported reset time is shared by fallback-enabled tasks using that same profile. Once it passes, a new run can try the preferred harness again. A run fails if it exhausts the list. Accepted next times continue to apply.
+
+A usage rejection before work began can hand off with the original instructions. To hand off after doing work, use `impulse agent checkpoint --summary TEXT` as a standalone tool call and let the command print its marker unchanged. Include remaining work and verified external effects, and ensure outstanding work has ended before saving. Impulse proceeds only if it sees that checkpoint as the last completed tool action and has sufficient execution evidence. The next agent gets the saved summary and verifies the recorded effects before continuing. An explicit agent outcome closes the attempt.
+
+The built-in headless Claude Code and Codex harnesses supply quota evidence. A custom process-owned harness needs a compatible `headless_command` and `quota_protocol = "claude-code"` or `quota_protocol = "codex"`. When the launch descriptor contains `quota_protocol`, the wrapper must forward the matching provider's JSONL stream unchanged on stdout (`claude -p --output-format stream-json --verbose` or `codex exec --json`), and propagate the provider exit status. Keep wrapper diagnostics on stderr. Each wrapper controls its own credentials, project trust, and permissions.
+
 ## Custom harnesses and terminals
 
 Profiles are local settings. Impulse never interpolates prompts into shell source. The `{launch_file}` placeholder must occupy an entire argument after the executable.
@@ -113,8 +129,9 @@ are enabled, while the run remains tracked. Notifications contain no raw error
 text; detailed errors stay in private run evidence. A failed turn may still have
 running tools. Idle sessions and zero observed tools do not prove external work
 has ended. Current observation can become unavailable without losing the last
-recorded failure. Observations never trigger automatic retries, change models,
-or override explicit task timing.
+recorded failure. Observations alone never trigger retries, change models, or
+override explicit task timing. Headless tasks can opt into the account-usage
+handoff described under [fallback harnesses](#fallback-harnesses).
 
 Custom harnesses may optionally report the same progress contract:
 
