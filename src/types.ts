@@ -17,7 +17,7 @@ export interface Definition {
 export type SessionMode = "keep-open" | "close-on-success" | "headless";
 export const sessionModes: readonly SessionMode[] = ["keep-open", "close-on-success", "headless"];
 export type QuotaProtocol = "claude-code" | "codex";
-export interface Profile { command: string[]; lifecycle?: "process" | "external"; headless_command?: string[]; quota_protocol?: QuotaProtocol }
+export interface Profile { command: string[]; lifecycle?: "process" | "external"; headless_command?: string[]; quota_protocol?: QuotaProtocol; quota_probe_command?: string[] }
 export interface Settings {
   schema_version: 1;
   defaults: { harness: string; terminal: string; session?: SessionMode };

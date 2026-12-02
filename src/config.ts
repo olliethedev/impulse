@@ -124,13 +124,14 @@ export function parseSettings(raw: string): Settings {
       const result: Record<string, Profile> = {};
       for (const [name, value] of Object.entries(values)) {
         requireThat(!["__proto__", "prototype", "constructor"].includes(name), "INVALID_CONFIG", "Invalid profile name");
-        const p = table(value, label === "harnesses" ? ["command", "lifecycle", "headless_command", "quota_protocol"] : ["command", "lifecycle"], `${label}.${name}`);
+        const p = table(value, label === "harnesses" ? ["command", "lifecycle", "headless_command", "quota_protocol", "quota_probe_command"] : ["command", "lifecycle"], `${label}.${name}`);
         const launchCommand = (value: unknown, field: string) => {
           const cmd = command(value, `${label}.${name}.${field}`);
           requireThat(cmd.slice(1).includes("{launch_file}") && cmd.filter(x => x.includes("{launch_file}")).every(x => x === "{launch_file}"), "INVALID_CONFIG", "Custom commands require a whole-argument {launch_file} placeholder after the executable");
           return cmd;
         };
         result[name] = { command: launchCommand(p.command, "command"), lifecycle: choice(p.lifecycle ?? "process", ["process", "external"], `${label}.${name}.lifecycle`), ...(p.headless_command !== undefined ? { headless_command: launchCommand(p.headless_command, "headless_command") } : {}), ...(p.quota_protocol !== undefined ? { quota_protocol: choice(p.quota_protocol, ["claude-code", "codex"], `${label}.${name}.quota_protocol`) } : {}) };
+        if (p.quota_probe_command !== undefined) result[name]!.quota_probe_command = command(p.quota_probe_command, `${label}.${name}.quota_probe_command`);
       }
       return result;
     }
@@ -169,10 +170,12 @@ export function executionProfile(settings: Settings, overrides: TaskOverrides, w
     return { harness: name, ...(profile ? { harness_profile: profile } : {}) };
   });
   if (fallbacks.length) {
-    requireThat(work === "agent" && session === "headless", "INVALID_PROFILE", "Fallback harnesses require a headless agent task");
+    requireThat(work === "agent", "INVALID_PROFILE", "Fallback harnesses require an agent task");
+    requireThat(session === "headless" || process.platform !== "win32", "INVALID_PROFILE", "Interactive fallback currently requires macOS or Linux");
     requireThat(new Set(names).size === names.length, "INVALID_PROFILE", "Primary and fallback harness names must be distinct");
     for (const profile of [primary!, ...fallbacks]) {
       requireThat(quotaProtocol(profile) && profile.harness_profile?.lifecycle !== "external", "INVALID_PROFILE", `Harness ${profile.harness} needs a supported quota protocol and a process-owned lifecycle for fallback`);
+      requireThat(session === "headless" || !profile.harness_profile || profile.harness_profile.quota_probe_command, "INVALID_PROFILE", `Harness ${profile.harness} needs quota_probe_command for interactive fallback`);
     }
   }
   return { harness, terminal, ...(session !== "keep-open" ? { session } : {}), ...(primary?.harness_profile ? { harness_profile: primary.harness_profile } : {}), ...(settings.terminals[terminal] ? { terminal_profile: settings.terminals[terminal] } : {}), ...(fallbacks.length ? { fallback_harnesses: fallbacks } : {}) };

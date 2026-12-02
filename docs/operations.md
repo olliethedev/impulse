@@ -60,7 +60,7 @@ headless_command = ["/path/to/agent-wrapper", "--headless", "{launch_file}"]
 
 ## Fallback harnesses
 
-An agent task running headless can opt into an ordered list of alternate harnesses. The list is a local execution setting. Use distinct harness names for accounts that have separate usage allowances.
+An agent task can opt into an ordered list of alternate harnesses. The list is a local execution setting. Use distinct harness names for accounts that have separate usage allowances.
 
 ```sh
 impulse task register task.toml --harness claude-code --session headless --fallback-harnesses alternate,codex
@@ -73,6 +73,8 @@ After a terminal account-usage rejection and verified process exit, Impulse can 
 A usage rejection before work began can hand off with the original instructions. To hand off after doing work, use `impulse agent checkpoint --summary TEXT` as a standalone tool call and let the command print its marker unchanged. Include remaining work and verified external effects, and ensure outstanding work has ended before saving. Impulse proceeds only if it sees that checkpoint as the last completed tool action and has sufficient execution evidence. The next agent gets the saved summary and verifies the recorded effects before continuing. An explicit agent outcome closes the attempt.
 
 The built-in headless Claude Code and Codex harnesses supply quota evidence. A custom process-owned harness needs a compatible `headless_command` and `quota_protocol = "claude-code"` or `quota_protocol = "codex"`. When the launch descriptor contains `quota_protocol`, the wrapper must forward the matching provider's JSONL stream unchanged on stdout (`claude -p --output-format stream-json --verbose` or `codex exec --json`), and propagate the provider exit status. Keep wrapper diagnostics on stderr. Each wrapper controls its own credentials, project trust, and permissions.
+
+On Linux and macOS, an interactive task can run a small usage probe before opening the harness session. The probe runs in an empty temporary directory and receives no task instructions. A confirmed account cap advances the chain. The selected harness opens its ordinary terminal session. Limits reached during that session require user intervention, and checkpoint handoffs apply to headless tasks. Custom interactive profiles specify a `quota_probe_command` argument array that uses the same account as their launcher, has no tool side effects, and emits the configured JSONL protocol.
 
 ## Custom harnesses and terminals
 

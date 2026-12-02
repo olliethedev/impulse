@@ -229,7 +229,7 @@ export class Engine {
   checkpoint(context: Context, summary: string): string {
     return this.store.atomic(() => {
       const { run, agent } = this.context(context);
-      requireThat(agent?.fallback_index !== undefined && agent.id === run.root_agent && agent.status === "running", "NO_FALLBACK_ATTEMPT", "A checkpoint requires a running fallback-enabled assignment", 4);
+      requireThat(agent?.fallback_index !== undefined && agent.id === run.root_agent && agent.status === "running" && run.profile.session === "headless", "NO_FALLBACK_ATTEMPT", "A checkpoint requires a running headless fallback assignment", 4);
       requireThat(summary.trim() && summary.length <= 8192 && !summary.includes("\0"), "INVALID_CHECKPOINT", "Supply a progress summary of at most 8192 characters without NUL");
       agent.checkpoint = { id: randomUUID(), summary };
       this.store.put("agents", agent);
@@ -463,6 +463,14 @@ export class Engine {
       execution.process_groups = [...new Set(groups)];
       if (startTicks !== undefined) execution.process_start_ticks = startTicks;
       if (ticket.kind === "agent") this.store.put("agents", execution as Agent); else { run.script = execution; this.store.put("runs", run); }
+    });
+  }
+  quotaProbeEnded(ticket: Ticket, nonce: string, pid: number) {
+    return this.store.atomic(() => {
+      const agent = this.agent(ticket.id);
+      requireThat(agent.runner_nonce === nonce && agent.process_groups?.length === 1 && agent.process_groups[0] === pid, "RUNNER_CHANGED", "Quota probe ownership mismatch", 4);
+      delete agent.process_groups;
+      this.store.put("agents", agent);
     });
   }
   observe(context: Context, observation: Observation, source: HarnessObservation["source"] = "wrapper"): Agent {

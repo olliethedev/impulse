@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { assignmentHarness, Engine, type Ticket } from "./engine.ts";
@@ -77,7 +78,7 @@ async function launch(engine: Engine, ticket: Ticket) {
   const { harness_profile: _primary, fallback_harnesses: _fallbacks, ...shared } = run.profile;
   const profile = { ...shared, ...assignmentHarness(run, agent) };
   const quota = agent?.fallback_index !== undefined && agent.id === run.root_agent ? quotaProtocol(profile) : undefined;
-  const descriptor: LaunchDescriptor = { schema_version: 1, ticket, task_name: engine.task(run.task_id).name, paths: p, context_file: contextFile, profile, runner: { command: [...selfCommand(), "_runner", file], cwd: run.definition.cwd }, keep_open: !!agent && profile.session !== "headless", ...(quota ? { quota_protocol: quota } : {}), ...(agent ? { instructions: assignmentInstructions(agent.instructions, contextFile, selfCommand(), !!quota) + sessionNote(profile) } : {}) };
+  const descriptor: LaunchDescriptor = { schema_version: 1, ticket, task_name: engine.task(run.task_id).name, paths: p, context_file: contextFile, profile, runner: { command: [...selfCommand(), "_runner", file], cwd: run.definition.cwd }, keep_open: !!agent && profile.session !== "headless", ...(quota ? { quota_protocol: quota } : {}), ...(agent ? { instructions: assignmentInstructions(agent.instructions, contextFile, selfCommand(), !!quota && profile.session === "headless") + sessionNote(profile) } : {}) };
   if (agent) {
     descriptor.instructions_file = join(p.launches, `${ticket.id}.instructions.md`);
     writeFileSync(descriptor.instructions_file, descriptor.instructions!, { mode: 0o600 });
@@ -114,6 +115,14 @@ async function headlessCommand(engine: Engine, context: Context, descriptor: Lau
   engine.observe(context, { state: "unavailable", note: "Headless Codex has no private observation transport; inspect the run log." }, "codex-app-server");
   const stream = descriptor.quota_protocol ? ["--json"] : [];
   return resume ? ["codex", "exec", "resume", resume, prompt] : ["codex", "exec", ...stream, "--cd", cwd, prompt];
+}
+function quotaProbeCommand(profile: ExecutionProfile): string[] {
+  if (profile.harness_profile?.quota_probe_command) return profile.harness_profile.quota_probe_command;
+  const prompt = "Reply with OK.";
+  if (profile.harness === "claude-code") {
+    return ["claude", "-p", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", "", "--disable-slash-commands", "--no-session-persistence", "--output-format", "stream-json", "--verbose", prompt];
+  }
+  return ["codex", "exec", "--json", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--disable", "hooks", "--disable", "plugins", "-c", 'approval_policy="never"', "-c", "mcp_servers={}", prompt];
 }
 /** Tells the agent how its session ends in a mode other than keep-open. */
 function sessionNote(profile: ExecutionProfile): string {
@@ -179,6 +188,27 @@ export async function runner(file: string) {
     const env = { ...process.env, IMPULSE_CONTEXT: descriptor.context_file, IMPULSE_TASK_ID: context.task_id, IMPULSE_RUN_ID: context.run_id, ...(context.agent_id ? { IMPULSE_AGENT_ID: context.agent_id } : {}) };
     delete env.IMPULSE_AGENT_ID; if (context.agent_id) env.IMPULSE_AGENT_ID = context.agent_id;
     const script = ticket.kind === "script";
+    if (!script && !headless && descriptor.quota_protocol) {
+      const probe = quotaProbeCommand(descriptor.profile), cwd = mkdtempSync(join(tmpdir(), "impulse-quota-"));
+      try {
+        // The probe gets no task prompt, working files, or assignment context.
+        const probeEnv: NodeJS.ProcessEnv = { ...env };
+        delete probeEnv.IMPULSE_CONTEXT;
+        const subprocess = spawn(probe[0]!, probe.slice(1), { cwd, env: probeEnv, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+        child = subprocess;
+        const exited = childExit(subprocess);
+        if (child.pid) engine.trackProcessGroups(ticket, nonce, [child.pid], startTicks);
+        const quota = await inspectQuota(subprocess.stdout!, descriptor.quota_protocol, () => {}).catch(() => undefined);
+        const result = await exited;
+        await waitForOwnedGroups();
+        if (quota?.beforeWork && result.code !== null && result.code !== 0 && !result.error) {
+          engine.ended(ticket, nonce, result.code, null, false, quota);
+          return;
+        }
+        if (child.pid) engine.quotaProbeEnded(ticket, nonce, child.pid);
+        child = undefined;
+      } finally { rmSync(cwd, { recursive: true, force: true }); }
+    }
     if (!script && !descriptor.profile.harness_profile) {
       const trust = await prepareProjectTrust(descriptor.profile.harness, run.definition.cwd, engine.settings().trust?.roots ?? [], env);
       if (trust) console.log(`Impulse trusted ${trust.projects.join(", ")} in ${trust.file}`);

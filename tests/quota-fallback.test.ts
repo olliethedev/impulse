@@ -139,7 +139,8 @@ test("adding an unused fallback profile preserves existing tasks and their expli
 test.skipIf(process.platform === "win32")("the CLI waits for the capped process to exit, then launches each configured harness", async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "impulse-quota-")));
   const bin = join(home, "bin"), cli = [process.execPath, resolve("src/cli.ts")];
-  const env = { ...process.env, IMPULSE_HOME: home, IMPULSE_CONTEXT: "", CODEX_HOME: join(home, "codex"), CLAUDE_CONFIG_DIR: join(home, "claude"), PATH: `${bin}:${process.env.PATH}`, FIXTURE_IMPULSE_CLI: JSON.stringify(cli) };
+  const trace = join(home, "attempts");
+  const env = { ...process.env, IMPULSE_HOME: home, IMPULSE_CONTEXT: "", CODEX_HOME: join(home, "codex"), CLAUDE_CONFIG_DIR: join(home, "claude"), PATH: `${bin}:${process.env.PATH}`, FIXTURE_IMPULSE_CLI: JSON.stringify(cli), FIXTURE_TRACE: trace };
   const invoke = async (...args: string[]) => {
     const child = Bun.spawn([...cli, ...args, "--json"], { cwd: home, env, stdout: "pipe", stderr: "inherit" });
     const output = await new Response(child.stdout).text();
@@ -152,11 +153,11 @@ test.skipIf(process.platform === "win32")("the CLI waits for the capped process 
     const harness = (kind: string) => [process.execPath, resolve("tests/fixtures/quota-harness.ts"), kind];
     for (const name of ["claude", "codex"]) writeFileSync(join(bin, name), `#!/bin/sh\nexec ${harness(name).map(shellQuote).join(" ")} "$@"\n`, { mode: 0o700 });
     const command = [...harness("alternate"), "{launch_file}"];
-    writeFileSync(settings, Bun.TOML.stringify({ schema_version: 1, notifications: { desktop: false }, harnesses: { alternate: { command, headless_command: command, quota_protocol: "codex" } } })!);
+    const terminal = [process.execPath, resolve("tests/fixtures/terminal.ts"), "{launch_file}"];
+    writeFileSync(settings, Bun.TOML.stringify({ schema_version: 1, defaults: { terminal: "fixture" }, notifications: { desktop: false }, terminals: { fixture: { command: terminal } }, harnesses: { alternate: { command, headless_command: command, quota_protocol: "codex", quota_probe_command: harness("alternate-probe") } } })!);
     expect((await invoke("config", "apply", settings)).code).toBe(0);
     writeFileSync(definition, 'schema_version=1\nname="quota-test"\ncwd="."\n[work]\nkind="agent"\ninstructions="Check fallback"\n[first_run]\nkind="now"\n');
     const register = (...args: string[]) => invoke("task", "register", definition, "--harness", "claude-code", "--disabled", ...args);
-    expect((await register("--fallback-harnesses", "codex")).error.code).toBe("INVALID_PROFILE");
     expect((await register("--session", "headless", "--fallback-harnesses", "codex,codex")).error.code).toBe("INVALID_PROFILE");
     const task = await register("--session", "headless", "--fallback-harnesses", "alternate,codex");
     expect(task.code).toBe(0);
@@ -177,6 +178,17 @@ test.skipIf(process.platform === "win32")("the CLI waits for the capped process 
     expect(readFileSync(join(home, "attempts"), "utf8")).toBe("claude\nalternate\ncodex\n");
     const cleared = await invoke("task", "update", task.data.id, "--clear-fallback-harnesses");
     expect(cleared.data.profile.fallback_harnesses).toBeUndefined();
+    await invoke("task", "update", task.data.id, "--session", "keep-open", "--fallback-harnesses", "alternate,codex");
+    writeFileSync(trace, "");
+    runId = (await invoke("task", "run", task.data.id)).data.id as string;
+    for (let i = 0; i < 120; i++) {
+      result = (await invoke("run", "show", runId)).data;
+      if (result.finished_at) break;
+      await Bun.sleep(50);
+    }
+    expect(result.status).toBe("succeeded");
+    expect(result.agents.map((agent: { status: string }) => agent.status)).toEqual(["failed", "succeeded"]);
+    expect(readFileSync(trace, "utf8")).toBe("claude-probe\nalternate-probe\nalternate\n");
   } finally {
     if (runId) await invoke("run", "stop", runId);
     await invoke("daemon", "stop");
