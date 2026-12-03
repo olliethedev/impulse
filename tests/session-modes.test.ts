@@ -34,6 +34,7 @@ const context = JSON.parse(readFileSync(process.env.IMPULSE_CONTEXT!, "utf8"));
 const instructions = readFileSync(join(context.paths.launches, context.agent_id + ".instructions.md"), "utf8");
 writeFileSync("instructions.md", instructions);
 console.log("HEADLESS OUTPUT from " + kind);
+if (kind === "codex") writeFileSync("profile.json", JSON.stringify(process.env.CODEX_HOME ?? null));
 const finish = async (outcome: string) => {
   const child = Bun.spawn([...${JSON.stringify(cli)}, "agent", "finish", "--outcome", outcome, "--summary", "fixture " + outcome, "--json"], { stdout: "ignore", stderr: "inherit" });
   if (await child.exited !== 0) process.exit(1);
@@ -75,10 +76,22 @@ if (instructions.startsWith("linger")) {
       expect(instructions.includes("Run long commands in the foreground")).toBe(name === "codex");
       expect(args.join(" ")).not.toMatch(/dangerously|bypass/);
       if (name === "claude") expect(args.slice(0, 3)).toEqual(["-p", "--permission-prompts", "none"]);
-      if (name === "codex") expect(args.slice(0, 3)).toEqual(["exec", "--cd", join(home, name)]);
+      if (name === "codex") {
+        expect(args.slice(0, 3)).toEqual(["exec", "--cd", join(home, name)]);
+        expect(JSON.parse(readFileSync(join(home, name, "profile.json"), "utf8"))).toBeNull();
+      }
       if (name === "pi") expect(args[0]).toBe("-p");
     }
     expect(existsSync(terminalLog)).toBe(false);
+
+    const script = join(home, "profile-script.toml");
+    writeFileSync(script, Bun.TOML.stringify({ schema_version: 1, name: "profile-script", cwd: ".",
+      work: { kind: "script", command: [process.execPath, "-e", "console.log(JSON.stringify(process.env.CODEX_HOME ?? null))"] },
+      first_run: { kind: "now" } })!);
+    expect((await invoke(["task", "register", script, "--harness", "codex"])).code).toBe(0);
+    const scriptRun = await ended("profile-script");
+    expect(scriptRun.status).toBe("succeeded");
+    expect((await invoke(["run", "logs", scriptRun.id])).data.log.trim()).toBe("null");
 
     // close-on-success: the harness is stopped once it reports success; a failure leaves it running.
     expect((await register("close", "claude-code", "linger", ["--session", "close-on-success"])).code).toBe(0);

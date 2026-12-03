@@ -32,7 +32,7 @@ process.exitCode = await finish.exited;
     const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
     for (const harness of ["codex", "claude"]) writeFileSync(join(bin, harness), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} ${harness} "$@"\n`, { mode: 0o700 });
     const settings = join(home, "settings.toml");
-    writeFileSync(settings, Bun.TOML.stringify({ schema_version: 1, defaults: { harness: "codex", terminal: "fixture" }, trust: { roots: [projects] }, notifications: { desktop: false }, terminals: { fixture: { command: [process.execPath, resolve("tests/fixtures/terminal.ts"), "{launch_file}"] } } })!);
+    writeFileSync(settings, Bun.TOML.stringify({ schema_version: 1, defaults: { harness: "codex", terminal: "fixture" }, trust: { roots: [projects] }, notifications: { desktop: false }, terminals: { fixture: { command: ["env", `CODEX_HOME=${env.CODEX_HOME}`, process.execPath, resolve("tests/fixtures/terminal.ts"), "{launch_file}"] } } })!);
     await invoke(["config", "apply", settings]);
     for (const harness of ["codex", "claude-code"]) {
       const cwd = join(projects, harness); mkdirSync(cwd);

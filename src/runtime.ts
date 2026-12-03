@@ -35,6 +35,8 @@ export function explicitPaths(state: string, config: string): Paths {
   return { state, config, db: join(state, "state.sqlite"), logs: join(state, "logs"), contexts: join(state, "contexts"), launches: join(state, "launches") };
 }
 export async function daemon(p: Paths) {
+  // The shared scheduler can be started from any Codex account. Custom harnesses select their own profile.
+  delete process.env.CODEX_HOME;
   const store = new Store(p), engine = new Engine(store, Date.now, elapsedClock), owner = randomUUID(), boot = bootId();
   const lease = engine.acquire(owner, process.pid, boot, alive); if (!lease) { store.close(); return; }
   let exiting = false;

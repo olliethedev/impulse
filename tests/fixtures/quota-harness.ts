@@ -24,6 +24,7 @@ if (kind === "alternate-probe") {
   process.exit(0);
 }
 
+if (kind === "alternate" || kind === "codex") writeFileSync(kind + "-profile", process.env.CODEX_HOME ?? "default");
 if (kind === "alternate") {
   const launch = JSON.parse(readFileSync(args[0]!, "utf8"));
   if (launch.quota_protocol !== "codex") throw new Error("Quota protocol missing from custom launch");

@@ -25,6 +25,8 @@ Definitions for non-project agent work can live under the configuration director
 
 Commands select an executable and arguments without an implicit shell. For Windows batch files, select `cmd.exe` explicitly and put the shell source in one final argument: `command = ["cmd.exe", "/d", "/c", '"C:\path with spaces\job.cmd" "argument value"']`. Impulse preserves that source for cmd's parser. PowerShell scripts can use an ordinary `powershell.exe -NoProfile -File` argument array.
 
+The scheduler clears the starting process's `CODEX_HOME`. Plain Codex in a scheduled script or headless agent, including a fallback, uses the user's default Codex profile. To use another profile, set `CODEX_HOME` in the script or custom harness wrapper. Interactive runners use their terminal's environment.
+
 ## Project trust for unattended starts
 
 Codex and Claude Code can stop at a workspace trust dialog the first time an agent starts in a new project. Tool approval and sandbox settings are separate. To authorize automatic project trust for a directory tree, add this to the **host's Impulse settings**, then run `impulse config apply FILE --json`:

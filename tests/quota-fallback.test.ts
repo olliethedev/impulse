@@ -152,7 +152,7 @@ test.skipIf(process.platform === "win32")("the CLI waits for the capped process 
     mkdirSync(bin);
     const harness = (kind: string) => [process.execPath, resolve("tests/fixtures/quota-harness.ts"), kind];
     for (const name of ["claude", "codex"]) writeFileSync(join(bin, name), `#!/bin/sh\nexec ${harness(name).map(shellQuote).join(" ")} "$@"\n`, { mode: 0o700 });
-    const command = [...harness("alternate"), "{launch_file}"];
+    const command = ["env", "CODEX_HOME=explicit-profile", ...harness("alternate"), "{launch_file}"];
     const terminal = [process.execPath, resolve("tests/fixtures/terminal.ts"), "{launch_file}"];
     writeFileSync(settings, Bun.TOML.stringify({ schema_version: 1, defaults: { terminal: "fixture" }, notifications: { desktop: false }, terminals: { fixture: { command: terminal } }, harnesses: { alternate: { command, headless_command: command, quota_protocol: "codex", quota_probe_command: harness("alternate-probe") } } })!);
     expect((await invoke("config", "apply", settings)).code).toBe(0);
@@ -176,6 +176,8 @@ test.skipIf(process.platform === "win32")("the CLI waits for the capped process 
     expect(result.status).toBe("succeeded");
     expect(result.agents.map((agent: { status: string }) => agent.status)).toEqual(["failed", "failed", "succeeded"]);
     expect(readFileSync(join(home, "attempts"), "utf8")).toBe("claude\nalternate\ncodex\n");
+    expect(readFileSync(join(home, "alternate-profile"), "utf8")).toBe("explicit-profile");
+    expect(readFileSync(join(home, "codex-profile"), "utf8")).toBe("default");
     const cleared = await invoke("task", "update", task.data.id, "--clear-fallback-harnesses");
     expect(cleared.data.profile.fallback_harnesses).toBeUndefined();
     await invoke("task", "update", task.data.id, "--session", "keep-open", "--fallback-harnesses", "alternate,codex");
