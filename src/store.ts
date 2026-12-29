@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync } from "node:fs";
 import { requireThat } from "./errors.ts";
 import { ensurePaths, type Paths } from "./paths.ts";
-import type { Agent, Event, Notification, Run, Task } from "./types.ts";
+import { activeStatuses, type Agent, type Event, type Notification, type Run, type Task } from "./types.ts";
 
 interface Collections { tasks: Task; runs: Run; agents: Agent; events: Event; notifications: Notification }
 /** All command mutations share one SQLite transaction boundary, including receipts and events. */
@@ -18,6 +18,9 @@ export class Store {
     this.db.transaction(() => {
       for (const name of ["tasks", "runs", "agents", "events", "notifications", "meta"])
         this.db.exec(`CREATE TABLE IF NOT EXISTS ${name} (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT`);
+      // Dispatch polls for active work; without these, every poll parses the complete history.
+      for (const name of ["runs", "agents"])
+        this.db.exec(`CREATE INDEX IF NOT EXISTS ${name}_status ON ${name} (json_extract(data, '$.status'))`);
       this.db.exec("PRAGMA user_version = 1");
     }).immediate();
   }
@@ -28,6 +31,10 @@ export class Store {
   }
   all<K extends keyof Collections>(table: K): Collections[K][] {
     return (this.db.query(`SELECT data FROM ${table} ORDER BY rowid`).all() as { data: string }[]).map(r => JSON.parse(r.data) as Collections[K]);
+  }
+  active<K extends "runs" | "agents">(table: K): Collections[K][] {
+    const statuses = activeStatuses.map(() => "?").join(",");
+    return (this.db.query(`SELECT data FROM ${table} WHERE json_extract(data, '$.status') IN (${statuses}) ORDER BY rowid`).all(...activeStatuses) as { data: string }[]).map(r => JSON.parse(r.data) as Collections[K]);
   }
   put<K extends keyof Collections>(table: K, value: Collections[K]) {
     this.db.query(`INSERT INTO ${table} (id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`).run(value.id, JSON.stringify(value));

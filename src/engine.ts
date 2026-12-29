@@ -39,6 +39,7 @@ export class Engine {
   agent(id: string): Agent { const agent = this.store.get("agents", id); requireThat(agent, "NOT_FOUND", `Agent not found: ${id}`, 3); return agent; }
   tasks(): Task[] { return this.store.all("tasks").filter(t => !t.removed); }
   runs(task?: string): Run[] { return this.store.all("runs").filter(r => !task || r.task_id === this.task(task).id); }
+  private activeRuns(taskId: string): Run[] { return this.store.active("runs").filter(r => r.task_id === taskId); }
   agents(run: string): Agent[] { return this.store.all("agents").filter(a => a.run_id === run); }
   events(run: string) { return this.store.all("events").filter(e => e.run_id === run); }
   private event(task: string, run: string | null, type: string, detail: unknown = {}) {
@@ -169,14 +170,14 @@ export class Engine {
   }
   remove(reference: string): Task {
     return this.store.atomic(() => {
-      const task = this.task(reference); requireThat(!this.runs(task.id).some(r => active(r.status)), "TASK_ACTIVE", "Stop or resolve active work before removing this task", 4);
+      const task = this.task(reference); requireThat(this.activeRuns(task.id).length === 0, "TASK_ACTIVE", "Stop or resolve active work before removing this task", 4);
       task.removed = true; task.enabled = false; task.next = null; this.store.put("tasks", task); this.event(task.id, null, "removed"); return task;
     });
   }
   manual(reference: string, reset = false): Run {
     return this.store.atomic(() => {
       const task = this.task(reference); requireThat(!task.removed, "NOT_FOUND", "Task is unregistered", 3);
-      requireThat(!this.runs(task.id).some(r => active(r.status)), "TASK_ACTIVE", "This task already has active work", 4);
+      requireThat(this.activeRuns(task.id).length === 0, "TASK_ACTIVE", "This task already has active work", 4);
       if (reset) { task.next = null; this.store.put("tasks", task); }
       return this.admit(task, "manual", 0);
     });
@@ -191,7 +192,7 @@ export class Engine {
       const session = resumableSession(agent);
       requireThat(session, "SESSION_UNKNOWN", "No Claude Code or Codex session was recorded for this agent; start a fresh run with task run", 4);
       requireThat(previous.revision === task.revision, "CONFIG_CHANGED", `This run used revision ${previous.revision}; revision ${task.revision} is applied, so start a fresh run with task run`, 4);
-      requireThat(!this.runs(task.id).some(r => active(r.status)), "TASK_ACTIVE", "This task already has active work", 4);
+      requireThat(this.activeRuns(task.id).length === 0, "TASK_ACTIVE", "This task already has active work", 4);
       const run = this.admit(task, "resume", 0), next = this.agent(run.root_agent!);
       if (mode || previous.profile.fallback_harnesses || run.profile.fallback_harnesses) {
         run.profile = executionProfile(this.settings(), { harness: assignmentHarness(previous, agent).harness, terminal: task.profile.terminal, session: mode ?? task.profile.session ?? "keep-open" });
@@ -237,9 +238,9 @@ export class Engine {
       return `IMPULSE_CHECKPOINT:${agent.checkpoint.id}`;
     });
   }
-  capacity(): { used: number; limit: number } { return { used: this.store.all("agents").filter(a => ["launching", "running", "stopping", "uncertain"].includes(a.status)).length, limit: this.settings().limits.agents }; }
+  capacity(): { used: number; limit: number } { return { used: this.store.active("agents").filter(a => ["launching", "running", "stopping", "uncertain"].includes(a.status)).length, limit: this.settings().limits.agents }; }
   capacityReport() {
-    const agents = this.store.all("agents").filter(a => ["launching", "running", "stopping", "uncertain"].includes(a.status));
+    const agents = this.store.active("agents").filter(a => ["launching", "running", "stopping", "uncertain"].includes(a.status));
     return { ...this.capacity(), executing: agents.filter(a => a.status !== "uncertain").length,
       uncertain: agents.filter(a => a.status === "uncertain").map(a => ({ agent_id: a.id, run_id: a.run_id,
         task_name: this.task(this.run(a.run_id).task_id).name, status: a.status,
@@ -389,7 +390,7 @@ export class Engine {
         if (due.source === "calendar" && due.nominal && task.last_calendar_nominal && due.nominal <= task.last_calendar_nominal) {
           task.next = schedule?.kind === "calendar" ? nextCalendar(schedule, this.now(), task.definition.policy.catch_up) : null; this.store.put("tasks", task); continue;
         }
-        const busy = this.runs(task.id).some(r => active(r.status));
+        const busy = this.activeRuns(task.id).length > 0;
         if (busy) {
           if (due.source === "calendar" && task.definition.policy.overlap === "skip") {
             task.next = schedule?.kind === "calendar" ? nextCalendar(schedule, this.now(), task.definition.policy.catch_up) : null;
@@ -408,13 +409,13 @@ export class Engine {
         this.admit(task, due.source, attempt);
       }
       const tickets: Ticket[] = [];
-      for (const run of this.runs()) {
+      for (const run of this.store.active("runs")) {
         if (run.cancel || !run.script || run.script.status !== "queued") continue;
         run.script.status = "launching"; run.script.launch_at = this.now(); run.script.boot_id = bootId; run.status = "running";
         this.store.put("runs", run); tickets.push({ kind: "script", id: run.id, run_id: run.id, ticket: run.script.ticket });
       }
       let capacity = this.capacity();
-      for (const agent of this.store.all("agents")) {
+      for (const agent of this.store.active("agents")) {
         const run = this.run(agent.run_id);
         if (run.cancel) continue;
         if (agent.status === "queued" && agent.fallback_index !== undefined && agent.id === run.root_agent) {
@@ -517,7 +518,7 @@ export class Engine {
         error: e.error, exit_code: e.exit_code, ended_at: e.ended_at, process_groups: e.process_groups ?? null,
         ...(kind === "agent" ? { harness: assignmentHarness(run, e as Agent).harness, outcome: (e as Agent).outcome, summary: (e as Agent).summary, superseded_by: (e as Agent).superseded_by } : {}) };
     });
-    const activeRuns = this.runs(task.id).filter(r => active(r.status)).map(r => r.id);
+    const activeRuns = this.activeRuns(task.id).map(r => r.id);
     const recovery: { command: string[]; when: string }[] = [];
     if (active(run.status)) recovery.push({ command: ["impulse", "run", "stop", run.id], when: "If abandoning this run, request scoped cancellation; verify tools and external work have stopped." });
     if (components.some(c => ["uncertain", "stopping"].includes(c.status))) recovery.push({ command: ["impulse", "run", "confirm-ended", run.id, "--reason", "<verified evidence>"], when: "Only after every runner and all owned/external work have ended. A missing PID or failed turn alone is insufficient." });
@@ -582,7 +583,7 @@ export class Engine {
   }
   reconcile(bootId: string, alive: (pid: number) => boolean, groupsEnded?: (groups: number[], context: Pick<Context, "run_id" | "agent_id"> & { start_ticks?: number | undefined }) => boolean) {
     this.store.atomic(() => {
-      for (const run of this.runs().filter(r => active(r.status))) {
+      for (const run of this.store.active("runs")) {
         const components = [...this.agents(run.id), ...(run.script ? [run.script] : [])];
         const rebooted = components.some(c => active(c.status) && c.boot_id && c.boot_id !== bootId);
         for (const component of components) {

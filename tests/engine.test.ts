@@ -181,3 +181,23 @@ test("an external harness exit alerts once while its run remains uncertain", () 
   f.advance(40000); f.engine.reconcile("boot", () => false);
   expect(f.store.all("notifications")).toHaveLength(1);
 });
+
+test("dispatch and reconciliation do not reread finished history", () => {
+  const f = setup(), task = f.engine.register(f.definition('[schedule]\nkind="completion"\nafter="1h"'));
+  for (let i = 0; i < 3; i++) {
+    f.engine.ended(f.tick().map(t => { f.engine.claim(t, "runner", 42, "boot"); return t; })[0]!, "runner", 0);
+    f.advance(3600000);
+  }
+  const all = f.store.all.bind(f.store);
+  f.store.all = (table => { if (table === "runs") throw new Error("read the complete run history"); return all(table); }) as typeof f.store.all;
+  const [ticket] = f.tick();
+  expect(ticket).toBeDefined();
+  expect(f.tick()).toEqual([]);
+  f.engine.claim(ticket!, "runner", 42, "boot");
+  expect(() => f.engine.manual(task.id)).toThrow("already has active work");
+  f.advance(20000);
+  f.engine.reconcile("boot", () => false, () => true);
+  expect(f.engine.run(ticket!.run_id).status).not.toBe("running");
+  f.store.all = all as typeof f.store.all;
+  expect(f.engine.runs(task.id)).toHaveLength(4);
+});
