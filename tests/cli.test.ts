@@ -93,7 +93,13 @@ test("CLI launches nested agents using custom profiles and preserves instruction
   expect(run.result.data.agents[0].instructions).toContain("$(do-not-execute)");
   const launchDirectory = (await invoke(home, ["doctor"])).result.data.paths.launches;
   for (const agent of run.result.data.agents) {
-    expect(JSON.parse(readFileSync(join(launchDirectory, `${agent.id}.json`), "utf8")).task_name).toBe("nested-title-demo");
+    const launch = JSON.parse(readFileSync(join(launchDirectory, `${agent.id}.json`), "utf8"));
+    expect(launch.task_name).toBe("nested-title-demo");
+    expect(launch.instructions).toContain("Use the harness's native subagents for work within this session");
+    expect(launch.instructions).toContain("If native subagents are unavailable, do the work in this session");
+    expect(launch.instructions).toContain("only when the user explicitly requests a separate Impulse assignment");
+    expect(launch.instructions).not.toContain("Use the Impulse CLI for nested agent requests");
+    expect(launch.instructions).toContain("agent finish --outcome success");
   }
   expect(JSON.stringify(run.result)).not.toContain('"token"');
   expect(Date.parse(task.next.at) - Date.parse(task.latest_run.finished_at)).toBe(86400000);
